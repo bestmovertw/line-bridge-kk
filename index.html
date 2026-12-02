@@ -14,6 +14,11 @@
         .btn-group { display: flex; flex-direction: column; gap: 15px; margin-top: 20px; }
         .line-btn { display: none; padding: 14px 24px; font-size: 18px; font-weight: bold; color: #ffffff; background-color: #00b900; text-decoration: none; border-radius: 50px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
         .call-btn { padding: 12px 20px; font-size: 16px; font-weight: bold; color: #333; background-color: #f0f0f0; text-decoration: none; border-radius: 50px; }
+        .pc-qr { display: none; }
+        .pc-qr .qr-code { width: 260px; height: 260px; margin: 4px auto 12px; }
+        .pc-qr .qr-code svg { width: 100%; height: 100%; display: block; }
+        .pc-hint { color: #777; font-size: 14px; font-weight: normal; margin: 0 0 6px; }
+        .pc-link { font-size: 14px; color: #06a94d; }
     </style>
 </head>
 <body>
@@ -21,9 +26,15 @@
         <div id="loader" class="loader"></div>
         <p id="status-text">請稍候，正在加入官方line...</p>
 
+        <div id="pc-qr" class="pc-qr">
+            <div id="pc-qr-code" class="qr-code" role="img" aria-label="加入 LINE 好友的 QR code"></div>
+            <p class="pc-hint">打開手機的相機或 LINE 掃描器，對準上方的 QR code。</p>
+            <a id="pc-line-link" href="#" class="pc-link">這台電腦已安裝 LINE？點此開啟</a>
+        </div>
+
         <div class="btn-group">
             <a id="manual-line-btn" href="#" class="line-btn">👉 點此開啟 LINE 加入好友</a>
-            <a href="tel:+886918052152" class="call-btn">☎️ 若無法加入，請點此打給阿德</a>
+            <a id="call-btn" href="tel:+886918052152" class="call-btn">☎️ 若無法加入，請點此打給阿德</a>
         </div>
     </div>
 
@@ -37,6 +48,12 @@
         };
 
         const MAX_HOPS = 3;
+
+        // 電腦用的 QR code 程式庫（只有電腦才載入；附完整性檢查）
+        const QR_LIB = {
+            SRC: "https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js",
+            INTEGRITY: "sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw=="
+        };
 
         function send(data) {
             try {
@@ -75,6 +92,48 @@
             window.location.assign(url);
         }
 
+        // 電腦：不跳走，顯示帶點擊編號的 QR code，請客人用手機掃。
+        // 手機掃了之後會在 LINE 裡開啟同一條 LIFF 連結，走 main() 的「第二段」，那時才送 webhook。
+        // QR 程式庫載入失敗或 5 秒沒好，就退回原本的做法（轉到 LINE 官方的加好友頁）。
+        function showPcQr(scanUrl, pcUrl) {
+            let done = false;
+            const fallback = () => {
+                if (done) return;
+                done = true;
+                safeRedirect(pcUrl, "若未自動開啟，請點擊下方按鈕加入 LINE：");
+            };
+            const render = () => {
+                if (done) return;
+                try {
+                    const qr = window.qrcode(0, 'M');
+                    qr.addData(scanUrl);
+                    qr.make();
+                    document.getElementById('pc-qr-code').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true });
+                    document.getElementById('pc-line-link').href = pcUrl;
+                    document.getElementById('loader').style.display = 'none';
+                    document.getElementById('status-text').innerText = "請用手機掃描 QR code，加入 LINE 好友";
+                    document.getElementById('call-btn').innerText = "☎️ 或直接來電 0918-052-152";
+                    document.getElementById('pc-qr').style.display = 'block';
+                    document.title = "用手機掃描加入 LINE";
+                    done = true;
+                } catch (e) {
+                    fallback();
+                }
+            };
+            try {
+                const s = document.createElement('script');
+                s.src = QR_LIB.SRC;
+                s.integrity = QR_LIB.INTEGRITY;
+                s.crossOrigin = "anonymous";
+                s.onload = render;
+                s.onerror = fallback;
+                document.head.appendChild(s);
+                setTimeout(fallback, 5000);
+            } catch (e) {
+                fallback();
+            }
+        }
+
         async function main() {
             try {
                 const params = new URLSearchParams(window.location.search);
@@ -91,6 +150,7 @@
                 const gclid  = getParam(params, 'gclid',  'saved_gclid');
                 const gbraid = getParam(params, 'gbraid', 'saved_gbraid');
                 const wbraid = getParam(params, 'wbraid', 'saved_wbraid');
+                const fromPc = getParam(params, 'pc',     'saved_pc') === '1';   // 從電腦的 QR code 掃進來的
 
                 fetch('https://api.ipify.org?format=json')
                     .then(r => r.json())
@@ -112,6 +172,12 @@
                         timestamp:  new Date().toISOString(),
                         lineUserId: "",
                         lineName:   ""
+                    };
+
+                    // 從電腦 QR code 掃進來的，來源前面加 PC_QR_（例如 PC_QR_Mobile_Success_UID）
+                    const sendLead = () => {
+                        if (fromPc) payload.source = "PC_QR_" + payload.source;
+                        send(payload);
                     };
 
                     let liffReady = false;
@@ -140,34 +206,37 @@
                         } catch (e) {
                             payload.source = "Mobile_LIFF_Profile_Error";
                         }
-                        send(payload);
+                        sendLead();
                         safeRedirect(addFriendUrl, "即將帶您加入好友，若未自動開啟請點下方按鈕：");
                         return;
                     }
 
                     // ★ 未登入（含 Chrome 無痕）→ 不跳登入、不自動跳轉，停頁顯示按鈕 ★
                     payload.source = liffReady ? "Chrome_Incognito_NoName_Manual" : "Mobile_LIFF_Timeout_Manual";
-                    send(payload);
+                    sendLead();
                     stopAndShowButton(addFriendUrl, "請點擊下方綠色按鈕加入 LINE 👇");
                     return;
                 }
 
                 // ============================================================
-                // 第一段：純外部瀏覽器 → 導去 liff.line.me（不送 webhook）
+                // 第一段：純外部瀏覽器（不送 webhook）
+                //   手機 → 導去 liff.line.me
+                //   電腦 → 顯示帶點擊編號的 QR code，請客人用手機掃
                 // ============================================================
-                sessionStorage.setItem('entered_liff', '1');
-
                 const qs =
                     `in_liff=1` +
                     `&gclid=${encodeURIComponent(gclid)}` +
                     `&gbraid=${encodeURIComponent(gbraid)}` +
                     `&wbraid=${encodeURIComponent(wbraid)}`;
 
-                const targetUrl = isMobile
-                    ? `https://liff.line.me/${CONFIG.LIFF_ID}?${qs}`
-                    : `https://line.me/R/ti/p/${CONFIG.PC_OA_ID}?gclid=${encodeURIComponent(gclid)}&gbraid=${encodeURIComponent(gbraid)}&wbraid=${encodeURIComponent(wbraid)}`;
+                if (isMobile) {
+                    sessionStorage.setItem('entered_liff', '1');
+                    safeRedirect(`https://liff.line.me/${CONFIG.LIFF_ID}?${qs}`, "若未自動開啟，請點擊下方按鈕加入 LINE：");
+                    return;
+                }
 
-                safeRedirect(targetUrl, "若未自動開啟，請點擊下方按鈕加入 LINE：");
+                const pcUrl = `https://line.me/R/ti/p/${CONFIG.PC_OA_ID}?gclid=${encodeURIComponent(gclid)}&gbraid=${encodeURIComponent(gbraid)}&wbraid=${encodeURIComponent(wbraid)}`;
+                showPcQr(`https://liff.line.me/${CONFIG.LIFF_ID}?${qs}&pc=1`, pcUrl);
 
             } catch (fatalError) {
                 console.error("發生嚴重錯誤", fatalError);
