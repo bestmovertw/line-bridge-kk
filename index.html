@@ -33,7 +33,9 @@
         </div>
 
         <div class="btn-group">
+            <span id="open-hint" style="display:none;font-size:15px;color:#666"></span>
             <a id="manual-line-btn" href="#" class="line-btn">👉 點此開啟 LINE 加入好友</a>
+            <a id="plain-add" href="#" style="display:none;padding:10px 0;font-size:16px;color:#067a35">打不開？點這裡直接加好友</a>
             <a id="call-btn" href="tel:+886918052152" class="call-btn">☎️ 若無法加入，請點此打給阿德</a>
         </div>
     </div>
@@ -98,6 +100,35 @@
             const btn = document.getElementById('manual-line-btn');
             btn.href = targetUrl || CONFIG.FALLBACK_URL;
             btn.style.display = 'inline-block';
+        }
+
+        // LINE 沒自動打開時，綠色按鈕改成「在 LINE 裡開這個中繼頁」，點擊編號才會跟 LINE 使用者編號一起留下來。
+        //   Android：直接指定用 LINE App 開這條 LIFF 連結；沒裝 LINE 就去加好友頁。
+        //   iPhone：Chrome 無痕不會把 liff.line.me 交給 App，改走 LINE 自己的「啟動 LINE」頁。
+        //           參數照 LINE 自己網頁的寫法包在 liff.state 裡，不要直接接在網址後面。
+        // 有值的點擊編號排最前面，後面再重複一次：LINE 只收到第一個參數、或剛好弄掉第一個，編號都還在。
+        function openInLineLink(liffUrl, addFriendUrl) {
+            if (/android/i.test(navigator.userAgent)) {
+                return `intent://${liffUrl.replace('https://', '')}#Intent;scheme=https;action=android.intent.action.VIEW;` +
+                    `category=android.intent.category.BROWSABLE;package=jp.naver.line.android;` +
+                    `S.browser_fallback_url=${encodeURIComponent(addFriendUrl)};end`;
+            }
+            const [page, query] = liffUrl.split('?');
+            return `${page.replace('https://liff.line.me/', 'https://line.me/R/app/')}?liff.state=${encodeURIComponent('?' + query)}`;
+        }
+
+        // 無痕模式的瀏覽器會先問一句，按錯就開不了 LINE，所以按鈕上面多一行提示。
+        // 按鈕下面另外留一個直接加好友的連結當備用。
+        function showOpenInLine(liffUrl, addFriendUrl) {
+            stopAndShowButton(openInLineLink(liffUrl, addFriendUrl), "請點擊下方綠色按鈕加入 LINE 👇");
+            const hint = document.getElementById('open-hint');
+            hint.textContent = /android/i.test(navigator.userAgent)
+                ? "如果跳出詢問，請按「離開」或「開啟」"
+                : "如果跳出詢問，請按「允許」或「打開」";
+            hint.style.display = 'block';
+            const plain = document.getElementById('plain-add');
+            plain.href = addFriendUrl;
+            plain.style.display = 'inline-block';
         }
 
         function getParam(params, key, storageKey) {
@@ -293,6 +324,14 @@
                     // ★ 未登入（含 Chrome 無痕）→ 不跳登入、不自動跳轉，停頁顯示按鈕 ★
                     payload.source = liffReady ? "Chrome_Incognito_NoName_Manual" : "Mobile_LIFF_Timeout_Manual";
                     sendLead();
+                    if (isMobile && !isLineUA) {
+                        const ids = ['gclid', 'gbraid', 'wbraid'].filter(k => payload[k])
+                            .map(k => `${k}=${encodeURIComponent(payload[k])}`);
+                        const query = [...ids, 'in_liff=1', ...ids.slice(0, 1), ...(fromPc ? ['pc=1'] : [])].join('&');
+                        const liffUrl = `https://liff.line.me/${CONFIG.LIFF_ID}?${query}`;
+                        showOpenInLine(liffUrl, addFriendUrl);
+                        return;
+                    }
                     stopAndShowButton(addFriendUrl, "請點擊下方綠色按鈕加入 LINE 👇");
                     return;
                 }
