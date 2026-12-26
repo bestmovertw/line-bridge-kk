@@ -244,6 +244,36 @@
             }
         }
 
+        // 按「打給專人」時，把點擊編號送到 n8n（格式與電話中繼頁 call-btn 相同）。
+        // 撥號仍由 tel: 連結直接處理，送資料失敗也不影響撥號；同一次開啟只送一次。
+        let callSent = false;
+        document.getElementById('call-btn').addEventListener('click', () => {
+            if (callSent) return;
+            callSent = true;
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const saved = (key) => {
+                    try { return sessionStorage.getItem(key) || ""; } catch (e) { return ""; }
+                };
+                const parts = {};
+                new Intl.DateTimeFormat('en-US', {
+                    timeZone: 'Asia/Taipei', hourCycle: 'h23',
+                    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+                }).formatToParts(new Date()).forEach(p => { parts[p.type] = p.value; });
+                const userId = `CAS${parts.year}${parts.month}${parts.day}${parts.hour}${parts.minute}`;
+                send({
+                    lineUserId: userId,
+                    lineName:   userId,
+                    gclid:      params.get('gclid')  || saved('saved_gclid'),
+                    gbraid:     params.get('gbraid') || saved('saved_gbraid'),
+                    wbraid:     params.get('wbraid') || saved('saved_wbraid'),
+                    user_ip:    saved('saved_ip') || "unknown",
+                    source:     "Auto_Phone_Trigger",
+                    timestamp:  new Date().toISOString()
+                });
+            } catch (err) { console.error("電話點擊送出失敗", err); }
+        });
+
         main();
     </script>
 </body>
