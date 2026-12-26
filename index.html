@@ -47,13 +47,36 @@
             FALLBACK_URL: "https://lin.ee/7fXzt2u"
         };
 
-        const MAX_HOPS = 3;
+        // 防止無限循環的保險：同一分頁 1 分鐘最多自動跳轉 10 次、1 天最多 60 次，超過就停在按鈕。
+        const MAX_HOPS_PER_MINUTE = 10;
+        const MAX_HOPS_PER_DAY = 60;
 
         // 電腦用的 QR code 程式庫（只有電腦才載入；附完整性檢查）
         const QR_LIB = {
             SRC: "https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js",
             INTEGRITY: "sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw=="
         };
+
+        // 瀏覽器不給用分頁暫存時（例如 Safari 開了「阻擋所有 Cookie」），改記在這一頁的記憶體裡：
+        // LINE 照樣會開，點擊編號照樣帶走。一般瀏覽器不受影響。
+        try {
+            sessionStorage.setItem('storage_ok', '1');
+        } catch (blocked) {
+            // 換頁就忘，不知道去過 LINE 沒有：手機一律當作去過，是不是重新點進來交給 isNewTap() 判斷
+            const memory = /iphone|ipad|ipod|android/i.test(navigator.userAgent) ? { entered_liff: '1' } : {};
+            // 記不住跳過幾次，網址又什麼都沒帶：停在按鈕，不自動跳，避免無限循環
+            if (!location.search) memory.hop_times = JSON.stringify(Array(MAX_HOPS_PER_MINUTE).fill(Date.now()));
+            try {
+                Object.defineProperty(window, 'sessionStorage', {
+                    configurable: true,
+                    value: {
+                        getItem: (key) => (key in memory ? memory[key] : null),
+                        setItem: (key, value) => { memory[key] = String(value); },
+                        removeItem: (key) => { delete memory[key]; }
+                    }
+                });
+            } catch (e) {}
+        }
 
         function send(data) {
             try {
@@ -83,12 +106,60 @@
             return v;
         }
 
-        // 自動跳轉（仍備好按鈕），帶硬上限
-        function safeRedirect(url, statusMsg) {
-            let hops = parseInt(sessionStorage.getItem('hop_count') || "0", 10) + 1;
-            sessionStorage.setItem('hop_count', String(hops));
+        // LINE 轉回來時會把原本的參數包在 liff.state 裡（?liff.state=%3Fgclid%3D…）。
+        // 先拆出來讀，不等 LIFF 還原，點擊編號才不會漏掉。只讀取，不改網址。
+        function unwrapLiffState(raw) {
+            const params = new URLSearchParams(raw);
+            const state = raw.get('liff.state') || '';
+            const q = state.indexOf('?');
+            if (q > -1) {
+                new URLSearchParams(state.slice(q + 1).split('#')[0]).forEach((v, k) => {
+                    if (!params.get(k)) params.set(k, v);
+                });
+            }
+            return params;
+        }
+
+        // 記下「這個分頁剛送客人去 LINE，或剛從 LINE 回來」
+        function markLineStep() {
+            sessionStorage.setItem('entered_liff', '1');
+            sessionStorage.setItem('line_step_at', String(Date.now()));
+        }
+
+        // 在這一筆瀏覽紀錄上做記號：手機回收背景分頁、之後重新載入同一頁時，
+        // 看得出來是同一頁，不是客人又點了一次。只加記號，不改網址。
+        function markThisVisit() {
+            try { history.replaceState(Object.assign({}, history.state, { sentToLine: true }), ''); } catch (e) {}
+        }
+
+        // 客人是不是從網站重新點進來的？重新整理、上一頁、手機重新載入、從 LINE 轉回來都不算。
+        function isNewTap() {
+            const nav = performance.getEntriesByType ? performance.getEntriesByType('navigation')[0] : null;
+            const oldType = performance.navigation ? performance.navigation.type : 0;   // 舊瀏覽器：1 重新整理、2 上一頁
+            const type = nav ? nav.type : (oldType === 1 ? 'reload' : oldType === 2 ? 'back_forward' : 'navigate');
+            if (type === 'reload' || type === 'back_forward') return false;
+            if (history.state && history.state.sentToLine) return false;   // 同一頁被手機重新載入
+
+            let ref = null;
+            try { ref = new URL(document.referrer); } catch (e) {}
+            if (ref) {
+                const fromLine = /(^|\.)line\.me$/.test(ref.hostname);
+                const fromSelf = ref.host === location.host && ref.pathname === location.pathname;   // LIFF 還原網址時自己重新載入
+                return !fromLine && !fromSelf;
+            }
+            // 看不到來源時（網站的連結多半是 noreferrer）：離上一次進出 LINE 超過 2 秒，就當成重新點進來
+            return Math.abs(Date.now() - Number(sessionStorage.getItem('line_step_at') || 0)) > 2000;
+        }
+
+        // 自動跳轉（仍備好按鈕），帶保險上限
+        function safeRedirect(url, statusMsg, maxPerMinute = MAX_HOPS_PER_MINUTE) {
+            const now = Date.now();
+            const within = (ms) => (t) => Math.abs(now - t) < ms;
+            let hops = [];
+            try { hops = JSON.parse(sessionStorage.getItem('hop_times') || '[]').filter(within(86400000)); } catch (e) {}
             stopAndShowButton(url, statusMsg);
-            if (hops > MAX_HOPS) return;
+            if (hops.length >= MAX_HOPS_PER_DAY || hops.filter(within(60000)).length >= maxPerMinute) return;
+            sessionStorage.setItem('hop_times', JSON.stringify(hops.concat(now)));
             window.location.assign(url);
         }
 
@@ -136,16 +207,20 @@
 
         async function main() {
             try {
-                const params = new URLSearchParams(window.location.search);
+                const raw = new URLSearchParams(window.location.search);   // 網址上直接看到的參數
+                const params = unwrapLiffState(raw);                       // 加上包在 liff.state 裡的
                 const ua = navigator.userAgent.toLowerCase();
                 const isLineUA = ua.indexOf('line') > -1;
                 const isMobile = /iphone|ipad|ipod|android/.test(ua);
                 const host = window.location.hostname.toLowerCase();
                 const onLiffHost = host.indexOf('liff.line.me') > -1 || host.indexOf('line.me') > -1;
 
+                // 網址有 LINE 的記號 → 從 LINE 轉回來的，走第二段。
+                // 沒有記號時才看分頁裡的舊記號；但客人從網站重新點進來時不算，要再開一次 LINE。
                 const enteredLiff =
-                    params.get('in_liff') === '1' ||
-                    sessionStorage.getItem('entered_liff') === '1';
+                    raw.get('in_liff') === '1' ||
+                    (isMobile && raw.has('liff.state')) ||
+                    ((sessionStorage.getItem('entered_liff') === '1' || (history.state && history.state.sentToLine)) && !isNewTap());
 
                 const gclid  = getParam(params, 'gclid',  'saved_gclid');
                 const gbraid = getParam(params, 'gbraid', 'saved_gbraid');
@@ -163,7 +238,8 @@
                 // 第二段：LINE / LIFF 環境
                 // ============================================================
                 if (isLineUA || enteredLiff || onLiffHost) {
-                    sessionStorage.setItem('entered_liff', '1');
+                    markLineStep();
+                    if (!isLineUA) markThisVisit();
 
                     let payload = {
                         gclid, gbraid, wbraid,
@@ -198,7 +274,10 @@
                     // ★ 已登入（一般瀏覽器）→ 拿名字、自動跳加好友 ★
                     if (liffReady && loggedIn) {
                         try {
-                            const profile = await liff.getProfile();
+                            const profile = await Promise.race([
+                                liff.getProfile(),
+                                new Promise((_, reject) => setTimeout(() => reject(new Error('profile_timeout')), 10000))   // LINE 沒回應也要把點擊編號送出去
+                            ]);
                             payload.lineUserId = profile.userId;
                             payload.lineName   = profile.displayName;
                             payload.source     = "Mobile_Success_UID";
@@ -207,7 +286,7 @@
                             payload.source = "Mobile_LIFF_Profile_Error";
                         }
                         sendLead();
-                        safeRedirect(addFriendUrl, "即將帶您加入好友，若未自動開啟請點下方按鈕：");
+                        safeRedirect(addFriendUrl, "即將帶您加入好友，若未自動開啟請點下方按鈕：", 3);   // 1 分鐘最多 3 次，客人按上一頁才離得開
                         return;
                     }
 
@@ -230,7 +309,8 @@
                     `&wbraid=${encodeURIComponent(wbraid)}`;
 
                 if (isMobile) {
-                    sessionStorage.setItem('entered_liff', '1');
+                    markLineStep();
+                    markThisVisit();
                     safeRedirect(`https://liff.line.me/${CONFIG.LIFF_ID}?${qs}`, "若未自動開啟，請點擊下方按鈕加入 LINE：");
                     return;
                 }
